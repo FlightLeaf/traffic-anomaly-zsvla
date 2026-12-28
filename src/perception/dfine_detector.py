@@ -77,9 +77,14 @@ class DFineClosedSetDetector:
 
         self._torch = torch
         if device == "auto":
-            self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            self._device = torch.device(
+                "cuda:0" if torch.cuda.is_available() else "cpu"
+            )
         else:
-            self._device = torch.device(device)
+            parsed = torch.device(device)
+            if parsed.type == "cuda" and parsed.index is None:
+                parsed = torch.device("cuda:0")
+            self._device = parsed
 
         self._is_cuda = self._device.type == "cuda"
         self._dtype = (
@@ -87,12 +92,13 @@ class DFineClosedSetDetector:
         )
 
         if self._is_cuda:
+            device_index = self._device.index if self._device.index is not None else 0
             torch.backends.cudnn.benchmark = True
             if self.vram_fraction is not None and 0.0 < self.vram_fraction <= 1.0:
                 torch.cuda.set_per_process_memory_fraction(
-                    self.vram_fraction, device=self._device
+                    self.vram_fraction, device=device_index
                 )
-            torch.cuda.reset_peak_memory_stats(self._device)
+            torch.cuda.reset_peak_memory_stats(device_index)
 
         self._processor = AutoImageProcessor.from_pretrained(self.model_id)
         self._model = DFineForObjectDetection.from_pretrained(self.model_id)
