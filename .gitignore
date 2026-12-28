@@ -1,0 +1,65 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# ---------- 环境与密钥 ----------
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+
+# ---------- 数据与模型大文件（建议用 Git LFS / DVC 管理）----------
+data/raw/
+data/processed/
+data/interim/
+*.mp4
+*.avi
+*.mkv
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.engine
+*.trt
+*.bin
+*.h5
+*.safetensors
+
+# ---------- 运行产物 ----------
+logs/
+outputs/
+runs/
+checkpoints/
+*.log
+
+# ---------- LaTeX 构建中间文件 ----------
+*.aux
+*.out
+*.toc
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+
+# ---------- 本地文档与工具目录（不入库）----------
+docs/
+AGENTS.md
+.workbuddy/
+
+# ---------- 编辑器与系统 ----------
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

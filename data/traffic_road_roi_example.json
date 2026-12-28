@@ -1,0 +1,16 @@
+{
+  "description": "Normalized Road ROI polygon for demo video focusing on main motorized lanes (excluding roadside billboard, right non-motorized waiting zone, and far horizon y < 0.24).",
+  "reference_resolution": "1280x720",
+  "road_roi_norm": [
+    [0.02, 0.98],
+    [0.00, 0.72],
+    [0.10, 0.50],
+    [0.18, 0.35],
+    [0.24, 0.24],
+    [0.46, 0.24],
+    [0.56, 0.36],
+    [0.65, 0.50],
+    [0.76, 0.72],
+    [0.89, 0.98]
+  ]
+}
