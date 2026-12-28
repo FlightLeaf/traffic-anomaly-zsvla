@@ -7,6 +7,11 @@ from .dual_rate_bg import (
     FrameResult,
     StaticCandidate,
 )
+from .l1_semantic_filter import (
+    L1CandidateResult,
+    L1FilterConfig,
+    L1SemanticPrototypeFilter,
+)
 
 __all__ = [
     "ClosedSetDetection",
@@ -14,5 +19,8 @@ __all__ = [
     "DualRateBackgroundSubtractor",
     "DualRateConfig",
     "FrameResult",
+    "L1CandidateResult",
+    "L1FilterConfig",
+    "L1SemanticPrototypeFilter",
     "StaticCandidate",
 ]

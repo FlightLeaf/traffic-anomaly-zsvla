@@ -16,6 +16,11 @@ import numpy as np
 
 from .dfine_detector import ClosedSetDetection, DFineClosedSetDetector
 from .dual_rate_bg import DualRateBackgroundSubtractor, DualRateConfig, FrameResult
+from .l1_semantic_filter import (
+    L1CandidateResult,
+    L1FilterConfig,
+    L1SemanticPrototypeFilter,
+)
 
 
 def draw_grid_reference(
@@ -96,6 +101,7 @@ def compose_quad_view(
     roi_polygon_norm: list[list[float]] | None,
     min_stationary_sec: float,
     closed_detections: list[ClosedSetDetection] | None = None,
+    l1_results: list[L1CandidateResult] | None = None,
     tile_w: int = 640,
     tile_h: int = 360,
 ) -> np.ndarray:
@@ -126,28 +132,73 @@ def compose_quad_view(
                 cv2.LINE_AA,
             )
 
-    for idx, cand in enumerate(result.candidates, start=1):
-        x1, y1, x2, y2 = cand.bbox_xyxy
-        roi_slice = tl[y1:y2, x1:x2]
-        overlay = roi_slice.copy()
-        overlay[cand.mask] = (0, 140, 255)
-        cv2.addWeighted(overlay, 0.45, roi_slice, 0.55, 0.0, roi_slice)
-        cv2.rectangle(tl, (x1, y1), (x2, y2), (0, 220, 255), 2)
-        gx, gy = (
-            int(round(cand.ground_point_xy[0])),
-            int(round(cand.ground_point_xy[1])),
-        )
-        cv2.circle(tl, (gx, gy), 5, (0, 0, 255), -1)
-        cv2.putText(
-            tl,
-            f"C{idx} {cand.stationary_seconds:.1f}s ({cand.area_px}px)",
-            (x1, max(36, y1 - 6)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
+    surviving_count = len(result.candidates)
+    l1_rejected_count = 0
+    if l1_results is not None:
+        surviving_count = 0
+        for idx, l1_res in enumerate(l1_results, start=1):
+            cand = l1_res.candidate
+            x1, y1, x2, y2 = cand.bbox_xyxy
+            if l1_res.decision == "REJECTED_BG":
+                l1_rejected_count += 1
+                cv2.rectangle(tl, (x1, y1), (x2, y2), (160, 160, 160), 1)
+                cv2.putText(
+                    tl,
+                    f"BG d={l1_res.delta_s_txt:+.2f} s={l1_res.s_neg:.2f}",
+                    (x1, max(36, y1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.46,
+                    (180, 180, 180),
+                    1,
+                    cv2.LINE_AA,
+                )
+                continue
+            surviving_count += 1
+            color = (0, 60, 255) if l1_res.decision == "POSITIVE" else (0, 215, 255)
+            tag = "POS" if l1_res.decision == "POSITIVE" else "GRAY"
+            roi_slice = tl[y1:y2, x1:x2]
+            overlay = roi_slice.copy()
+            overlay[cand.mask] = color
+            cv2.addWeighted(overlay, 0.45, roi_slice, 0.55, 0.0, roi_slice)
+            cv2.rectangle(tl, (x1, y1), (x2, y2), color, 2)
+            gx, gy = (
+                int(round(cand.ground_point_xy[0])),
+                int(round(cand.ground_point_xy[1])),
+            )
+            cv2.circle(tl, (gx, gy), 5, (0, 0, 255), -1)
+            cv2.putText(
+                tl,
+                f"C{idx}[{tag}] d={l1_res.delta_s_txt:+.2f} s={l1_res.s_neg:.2f}",
+                (x1, max(36, y1 - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+    else:
+        for idx, cand in enumerate(result.candidates, start=1):
+            x1, y1, x2, y2 = cand.bbox_xyxy
+            roi_slice = tl[y1:y2, x1:x2]
+            overlay = roi_slice.copy()
+            overlay[cand.mask] = (0, 140, 255)
+            cv2.addWeighted(overlay, 0.45, roi_slice, 0.55, 0.0, roi_slice)
+            cv2.rectangle(tl, (x1, y1), (x2, y2), (0, 220, 255), 2)
+            gx, gy = (
+                int(round(cand.ground_point_xy[0])),
+                int(round(cand.ground_point_xy[1])),
+            )
+            cv2.circle(tl, (gx, gy), 5, (0, 0, 255), -1)
+            cv2.putText(
+                tl,
+                f"C{idx} {cand.stationary_seconds:.1f}s ({cand.area_px}px)",
+                (x1, max(36, y1 - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
 
     status = (
         "WARMUP"
@@ -160,9 +211,10 @@ def compose_quad_view(
         if closed_detections is not None
         else ""
     )
+    l1_tag = f" L1Rej={l1_rejected_count}" if l1_results is not None else ""
     _label_tile(
         tl_tile,
-        f"1. Input [{status}] Debris={len(result.candidates)}{closed_tag} | "
+        f"1. Input [{status}] Debris={surviving_count}{closed_tag}{l1_tag} | "
         f"BG {result.total_ms:.1f}ms",
     )
 
@@ -283,6 +335,18 @@ def run_demo(args: argparse.Namespace) -> dict:
             vram_fraction=args.vram_fraction,
         )
 
+    l1_filter: L1SemanticPrototypeFilter | None = None
+    if args.enable_l1_filter:
+        l1_cfg = L1FilterConfig(
+            siglip_model_id=args.siglip_model,
+            dinov2_model_id=args.dinov2_model,
+            tau_high=args.l1_tau_high,
+            tau_low=args.l1_tau_low,
+            s_neg_reject=args.l1_s_neg_reject,
+            use_fp16=not args.disable_fp16,
+        )
+        l1_filter = L1SemanticPrototypeFilter(config=l1_cfg, device=args.device)
+
     out_video_path = out_dir / args.output_name
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(out_video_path), fourcc, src_fps, (1280, 720))
@@ -293,6 +357,8 @@ def run_demo(args: argparse.Namespace) -> dict:
 
     decode_ms_list: list[float] = []
     det_ms_list: list[float] = []
+    l1_ms_list: list[float] = []
+    l1_per_roi_ms_list: list[float] = []
     algo_ms_list: list[float] = []
     bg_ms_list: list[float] = []
     shadow_ms_list: list[float] = []
@@ -301,12 +367,21 @@ def run_demo(args: argparse.Namespace) -> dict:
 
     processed = 0
     surge_frames = 0
+    frames_with_raw_candidates = 0
     frames_with_candidates = 0
     max_candidates_seen = 0
     ghosts_unfrozen_total = 0
     closed_det_total = 0
     suppressed_by_closed_total = 0
+    l1_rois_screened = 0
+    l1_pos_total = 0
+    l1_gray_total = 0
+    l1_rej_total = 0
+    l1_prototypes_seeded = False
+    l1_num_prototypes = 0
+    l1_sample_scores: list[dict] = []
     detector_stats = None
+    combined_peak_vram_mb = 0.0
     batch_size = max(1, args.batch_size if detector is not None else 1)
     t_wall_start = time.perf_counter()
 
@@ -352,12 +427,56 @@ def run_demo(args: argparse.Namespace) -> dict:
                     return_debug=True,
                 )
 
+                # Auto-seed zero-annotation DINOv2 road negative prototypes once
+                if (
+                    l1_filter is not None
+                    and not l1_prototypes_seeded
+                    and not res.warming_up
+                    and res.bg_slow_bgr is not None
+                ):
+                    l1_num_prototypes = l1_filter.seed_road_prototypes_from_background(
+                        res.bg_slow_bgr, subtractor.roi_mask
+                    )
+                    l1_prototypes_seeded = True
+
+                l1_results: list[L1CandidateResult] | None = None
+                l1_ms = 0.0
+                if l1_filter is not None:
+                    if res.candidates:
+                        l1_results, l1_ms = l1_filter.screen_candidates(
+                            frame, res.candidates
+                        )
+                        l1_rois_screened += len(l1_results)
+                        l1_per_roi_ms_list.append(l1_ms / float(len(l1_results)))
+                        for lr in l1_results:
+                            if lr.decision == "POSITIVE":
+                                l1_pos_total += 1
+                            elif lr.decision == "GRAY_ZONE":
+                                l1_gray_total += 1
+                            else:
+                                l1_rej_total += 1
+                            if len(l1_sample_scores) < 8:
+                                l1_sample_scores.append(
+                                    {
+                                        "frame": processed + 1,
+                                        "decision": lr.decision,
+                                        "delta_s_txt": lr.delta_s_txt,
+                                        "pos_score": lr.pos_score,
+                                        "neg_score": lr.neg_score,
+                                        "s_neg": lr.s_neg,
+                                        "top_prompt": lr.top_prompt,
+                                    }
+                                )
+                    else:
+                        l1_results = []
+
                 quad = compose_quad_view(
                     frame,
                     res,
                     roi_polygon_norm=roi_polygon,
                     min_stationary_sec=cfg.min_stationary_seconds,
                     closed_detections=dets,
+                    l1_results=l1_results,
                 )
                 writer.write(quad)
                 if processed + 1 == snapshot_frame:
@@ -365,17 +484,25 @@ def run_demo(args: argparse.Namespace) -> dict:
 
                 decode_ms_list.append(dec_ms)
                 det_ms_list.append(per_frame_det_ms)
+                l1_ms_list.append(l1_ms)
                 algo_ms_list.append(res.total_ms)
                 bg_ms_list.append(res.bg_ms)
                 shadow_ms_list.append(res.shadow_ms)
                 post_ms_list.append(res.post_ms)
-                e2e_ms_list.append(dec_ms + per_frame_det_ms + res.total_ms)
+                e2e_ms_list.append(dec_ms + per_frame_det_ms + l1_ms + res.total_ms)
 
                 if res.illumination_surge:
                     surge_frames += 1
                 if res.candidates:
+                    frames_with_raw_candidates += 1
+                surviving = (
+                    [lr for lr in l1_results if lr.decision != "REJECTED_BG"]
+                    if l1_results is not None
+                    else res.candidates
+                )
+                if surviving:
                     frames_with_candidates += 1
-                    max_candidates_seen = max(max_candidates_seen, len(res.candidates))
+                    max_candidates_seen = max(max_candidates_seen, len(surviving))
                 if dets is not None:
                     closed_det_total += len(dets)
                 suppressed_by_closed_total += res.suppressed_by_closed_set
@@ -385,9 +512,18 @@ def run_demo(args: argparse.Namespace) -> dict:
 
         if detector is not None:
             detector_stats = detector.get_stats()
+            combined_peak_vram_mb = detector_stats.peak_vram_mb
+        elif l1_filter is not None and l1_filter._is_cuda:
+            combined_peak_vram_mb = round(
+                l1_filter._torch.cuda.max_memory_allocated(l1_filter._device)
+                / (1024**2),
+                1,
+            )
     finally:
         cap.release()
         writer.release()
+        if l1_filter is not None:
+            l1_filter.close()
         if detector is not None:
             detector.close()
 
@@ -420,6 +556,8 @@ def run_demo(args: argparse.Namespace) -> dict:
         "latency_ms": {
             "decode_resize": _stats(decode_ms_list),
             "closed_set_det": _stats(det_ms_list),
+            "l1_semantic_amortized": _stats(l1_ms_list),
+            "l1_per_roi": _stats(l1_per_roi_ms_list),
             "bg_diff": _stats(bg_ms_list),
             "shadow_suppression": _stats(shadow_ms_list),
             "post_state_machine": _stats(post_ms_list),
@@ -434,14 +572,31 @@ def run_demo(args: argparse.Namespace) -> dict:
                 "dtype": detector_stats.dtype,
                 "batch_size": batch_size,
                 "vram_fraction_cap": detector_stats.vram_fraction_cap,
-                "peak_vram_mb": detector_stats.peak_vram_mb,
-                "current_vram_mb": detector_stats.current_vram_mb,
+                "combined_peak_vram_mb": combined_peak_vram_mb,
                 "total_closed_detections": closed_det_total,
             }
             if detector_stats is not None
             else None
         ),
+        "l1_semantic_gpu": (
+            {
+                "siglip_model_id": args.siglip_model,
+                "dinov2_model_id": args.dinov2_model,
+                "road_prototypes_count": l1_num_prototypes,
+                "total_rois_screened": l1_rois_screened,
+                "positive_count": l1_pos_total,
+                "gray_zone_count": l1_gray_total,
+                "rejected_bg_count": l1_rej_total,
+                "rejection_rate_pct": round(
+                    100.0 * l1_rej_total / max(1, l1_rois_screened), 2
+                ),
+                "sample_scores": l1_sample_scores,
+            }
+            if args.enable_l1_filter
+            else None
+        ),
         "detections_summary": {
+            "frames_with_raw_static_candidates": frames_with_raw_candidates,
             "frames_with_static_candidates": frames_with_candidates,
             "max_candidates_in_frame": max_candidates_seen,
             "suppressed_by_closed_set_blobs": suppressed_by_closed_total,
@@ -490,8 +645,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--conf-thresh", type=float, default=0.30)
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--vram-fraction", type=float, default=0.25)
+    parser.add_argument("--vram-fraction", type=float, default=0.30)
     parser.add_argument("--disable-fp16", action="store_true")
+    parser.add_argument("--enable-l1-filter", action="store_true")
+    parser.add_argument(
+        "--siglip-model",
+        type=str,
+        default="google/siglip-base-patch16-224",
+    )
+    parser.add_argument(
+        "--dinov2-model",
+        type=str,
+        default="facebook/dinov2-small",
+    )
+    parser.add_argument("--l1-tau-high", type=float, default=0.20)
+    parser.add_argument("--l1-tau-low", type=float, default=0.0)
+    parser.add_argument("--l1-s-neg-reject", type=float, default=0.80)
     return parser.parse_args()
 
 
