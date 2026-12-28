@@ -12,6 +12,12 @@ from .l1_semantic_filter import (
     L1FilterConfig,
     L1SemanticPrototypeFilter,
 )
+from .l2_vlm_arbiter import (
+    L2ArbiterConfig,
+    L2Verdict,
+    L2VLMArbiter,
+    SpatialArbiterCache,
+)
 
 __all__ = [
     "ClosedSetDetection",
@@ -22,5 +28,9 @@ __all__ = [
     "L1CandidateResult",
     "L1FilterConfig",
     "L1SemanticPrototypeFilter",
+    "L2ArbiterConfig",
+    "L2Verdict",
+    "L2VLMArbiter",
+    "SpatialArbiterCache",
     "StaticCandidate",
 ]

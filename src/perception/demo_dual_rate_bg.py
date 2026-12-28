@@ -21,6 +21,7 @@ from .l1_semantic_filter import (
     L1FilterConfig,
     L1SemanticPrototypeFilter,
 )
+from .l2_vlm_arbiter import L2ArbiterConfig, L2Verdict, L2VLMArbiter
 
 
 def draw_grid_reference(
@@ -102,6 +103,7 @@ def compose_quad_view(
     min_stationary_sec: float,
     closed_detections: list[ClosedSetDetection] | None = None,
     l1_results: list[L1CandidateResult] | None = None,
+    l2_verdicts: dict[int, L2Verdict] | None = None,
     tile_w: int = 640,
     tile_h: int = 360,
 ) -> np.ndarray:
@@ -134,6 +136,7 @@ def compose_quad_view(
 
     surviving_count = len(result.candidates)
     l1_rejected_count = 0
+    l2_rejected_count = 0
     if l1_results is not None:
         surviving_count = 0
         for idx, l1_res in enumerate(l1_results, start=1):
@@ -144,7 +147,7 @@ def compose_quad_view(
                 cv2.rectangle(tl, (x1, y1), (x2, y2), (160, 160, 160), 1)
                 cv2.putText(
                     tl,
-                    f"BG d={l1_res.delta_s_txt:+.2f} s={l1_res.s_neg:.2f}",
+                    f"L1:BG d={l1_res.delta_s_txt:+.2f} s={l1_res.s_neg:.2f}",
                     (x1, max(36, y1 - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.46,
@@ -153,9 +156,34 @@ def compose_quad_view(
                     cv2.LINE_AA,
                 )
                 continue
+
+            verdict = l2_verdicts.get(idx - 1) if l2_verdicts is not None else None
+            if verdict is not None and not verdict.is_debris:
+                l2_rejected_count += 1
+                cv2.rectangle(tl, (x1, y1), (x2, y2), (170, 200, 170), 1)
+                cache_tag = "C" if verdict.from_cache else "VLM"
+                cv2.putText(
+                    tl,
+                    f"L2:BG({cache_tag}) {verdict.category}",
+                    (x1, max(36, y1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.46,
+                    (180, 220, 180),
+                    1,
+                    cv2.LINE_AA,
+                )
+                continue
+
             surviving_count += 1
-            color = (0, 60, 255) if l1_res.decision == "POSITIVE" else (0, 215, 255)
-            tag = "POS" if l1_res.decision == "POSITIVE" else "GRAY"
+            if verdict is not None and verdict.is_debris:
+                color = (0, 40, 255)
+                label = f"C{idx}[L2:{verdict.category}] {verdict.confidence:.2f}"
+            else:
+                color = (0, 60, 255) if l1_res.decision == "POSITIVE" else (0, 215, 255)
+                tag = "POS" if l1_res.decision == "POSITIVE" else "GRAY"
+                label = (
+                    f"C{idx}[{tag}] d={l1_res.delta_s_txt:+.2f} s={l1_res.s_neg:.2f}"
+                )
             roi_slice = tl[y1:y2, x1:x2]
             overlay = roi_slice.copy()
             overlay[cand.mask] = color
@@ -168,7 +196,7 @@ def compose_quad_view(
             cv2.circle(tl, (gx, gy), 5, (0, 0, 255), -1)
             cv2.putText(
                 tl,
-                f"C{idx}[{tag}] d={l1_res.delta_s_txt:+.2f} s={l1_res.s_neg:.2f}",
+                label,
                 (x1, max(36, y1 - 6)),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.50,
@@ -212,9 +240,10 @@ def compose_quad_view(
         else ""
     )
     l1_tag = f" L1Rej={l1_rejected_count}" if l1_results is not None else ""
+    l2_tag = f" L2Rej={l2_rejected_count}" if l2_verdicts is not None else ""
     _label_tile(
         tl_tile,
-        f"1. Input [{status}] Debris={surviving_count}{closed_tag}{l1_tag} | "
+        f"1. Input [{status}] Debris={surviving_count}{closed_tag}{l1_tag}{l2_tag} | "
         f"BG {result.total_ms:.1f}ms",
     )
 
@@ -347,6 +376,16 @@ def run_demo(args: argparse.Namespace) -> dict:
         )
         l1_filter = L1SemanticPrototypeFilter(config=l1_cfg, device=args.device)
 
+    l2_arbiter: L2VLMArbiter | None = None
+    if args.enable_l2_vlm:
+        l2_cfg = L2ArbiterConfig(
+            model_id=args.l2_vlm_model,
+            fps=src_fps,
+            cooldown_seconds=args.l2_cooldown_sec,
+            cache_iou_thresh=args.l2_cache_iou,
+        )
+        l2_arbiter = L2VLMArbiter(config=l2_cfg, device=args.device)
+
     out_video_path = out_dir / args.output_name
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(out_video_path), fourcc, src_fps, (1280, 720))
@@ -359,6 +398,8 @@ def run_demo(args: argparse.Namespace) -> dict:
     det_ms_list: list[float] = []
     l1_ms_list: list[float] = []
     l1_per_roi_ms_list: list[float] = []
+    l2_ms_list: list[float] = []
+    l2_call_ms_list: list[float] = []
     algo_ms_list: list[float] = []
     bg_ms_list: list[float] = []
     shadow_ms_list: list[float] = []
@@ -380,6 +421,13 @@ def run_demo(args: argparse.Namespace) -> dict:
     l1_prototypes_seeded = False
     l1_num_prototypes = 0
     l1_sample_scores: list[dict] = []
+    l2_gray_inputs = 0
+    l2_actual_calls = 0
+    l2_cache_hits = 0
+    l2_confirmed_debris = 0
+    l2_rejected_bg = 0
+    l2_call_logs: list[dict] = []
+    l2_dtype_name = l2_arbiter.dtype_name if l2_arbiter is not None else None
     detector_stats = None
     combined_peak_vram_mb = 0.0
     batch_size = max(1, args.batch_size if detector is not None else 1)
@@ -470,6 +518,42 @@ def run_demo(args: argparse.Namespace) -> dict:
                     else:
                         l1_results = []
 
+                l2_verdicts: dict[int, L2Verdict] | None = None
+                l2_ms = 0.0
+                if l2_arbiter is not None and l1_results is not None:
+                    l2_verdicts = {}
+                    for r_idx, lr in enumerate(l1_results):
+                        if lr.decision != "GRAY_ZONE":
+                            continue
+                        l2_gray_inputs += 1
+                        verdict = l2_arbiter.arbitrate(
+                            frame, lr, frame_index=processed + 1
+                        )
+                        l2_verdicts[r_idx] = verdict
+                        if verdict.from_cache:
+                            l2_cache_hits += 1
+                        else:
+                            l2_actual_calls += 1
+                            l2_ms += verdict.latency_ms
+                            l2_call_ms_list.append(verdict.latency_ms)
+                            if len(l2_call_logs) < 12:
+                                l2_call_logs.append(
+                                    {
+                                        "frame": processed + 1,
+                                        "bbox": list(lr.candidate.bbox_xyxy),
+                                        "is_debris": verdict.is_debris,
+                                        "category": verdict.category,
+                                        "confidence": verdict.confidence,
+                                        "reason": verdict.reason,
+                                        "parse_ok": verdict.parse_ok,
+                                        "latency_ms": verdict.latency_ms,
+                                    }
+                                )
+                        if verdict.is_debris:
+                            l2_confirmed_debris += 1
+                        else:
+                            l2_rejected_bg += 1
+
                 quad = compose_quad_view(
                     frame,
                     res,
@@ -477,6 +561,7 @@ def run_demo(args: argparse.Namespace) -> dict:
                     min_stationary_sec=cfg.min_stationary_seconds,
                     closed_detections=dets,
                     l1_results=l1_results,
+                    l2_verdicts=l2_verdicts,
                 )
                 writer.write(quad)
                 if processed + 1 == snapshot_frame:
@@ -485,21 +570,30 @@ def run_demo(args: argparse.Namespace) -> dict:
                 decode_ms_list.append(dec_ms)
                 det_ms_list.append(per_frame_det_ms)
                 l1_ms_list.append(l1_ms)
+                l2_ms_list.append(l2_ms)
                 algo_ms_list.append(res.total_ms)
                 bg_ms_list.append(res.bg_ms)
                 shadow_ms_list.append(res.shadow_ms)
                 post_ms_list.append(res.post_ms)
-                e2e_ms_list.append(dec_ms + per_frame_det_ms + l1_ms + res.total_ms)
+                e2e_ms_list.append(
+                    dec_ms + per_frame_det_ms + l1_ms + l2_ms + res.total_ms
+                )
 
                 if res.illumination_surge:
                     surge_frames += 1
                 if res.candidates:
                     frames_with_raw_candidates += 1
-                surviving = (
-                    [lr for lr in l1_results if lr.decision != "REJECTED_BG"]
-                    if l1_results is not None
-                    else res.candidates
-                )
+                if l1_results is not None:
+                    surviving = []
+                    for r_idx, lr in enumerate(l1_results):
+                        if lr.decision == "REJECTED_BG":
+                            continue
+                        v = l2_verdicts.get(r_idx) if l2_verdicts is not None else None
+                        if v is not None and not v.is_debris:
+                            continue
+                        surviving.append(lr)
+                else:
+                    surviving = res.candidates
                 if surviving:
                     frames_with_candidates += 1
                     max_candidates_seen = max(max_candidates_seen, len(surviving))
@@ -513,6 +607,12 @@ def run_demo(args: argparse.Namespace) -> dict:
         if detector is not None:
             detector_stats = detector.get_stats()
             combined_peak_vram_mb = detector_stats.peak_vram_mb
+        elif l2_arbiter is not None and l2_arbiter._is_cuda:
+            combined_peak_vram_mb = round(
+                l2_arbiter._torch.cuda.max_memory_allocated(l2_arbiter._device)
+                / (1024**2),
+                1,
+            )
         elif l1_filter is not None and l1_filter._is_cuda:
             combined_peak_vram_mb = round(
                 l1_filter._torch.cuda.max_memory_allocated(l1_filter._device)
@@ -522,6 +622,8 @@ def run_demo(args: argparse.Namespace) -> dict:
     finally:
         cap.release()
         writer.release()
+        if l2_arbiter is not None:
+            l2_arbiter.close()
         if l1_filter is not None:
             l1_filter.close()
         if detector is not None:
@@ -558,6 +660,8 @@ def run_demo(args: argparse.Namespace) -> dict:
             "closed_set_det": _stats(det_ms_list),
             "l1_semantic_amortized": _stats(l1_ms_list),
             "l1_per_roi": _stats(l1_per_roi_ms_list),
+            "l2_vlm_amortized": _stats(l2_ms_list),
+            "l2_per_call": _stats(l2_call_ms_list),
             "bg_diff": _stats(bg_ms_list),
             "shadow_suppression": _stats(shadow_ms_list),
             "post_state_machine": _stats(post_ms_list),
@@ -593,6 +697,25 @@ def run_demo(args: argparse.Namespace) -> dict:
                 "sample_scores": l1_sample_scores,
             }
             if args.enable_l1_filter
+            else None
+        ),
+        "l2_vlm_gpu": (
+            {
+                "model_id": args.l2_vlm_model,
+                "dtype": l2_dtype_name,
+                "cooldown_sec": args.l2_cooldown_sec,
+                "cache_iou_thresh": args.l2_cache_iou,
+                "total_gray_inputs": l2_gray_inputs,
+                "vlm_actual_calls": l2_actual_calls,
+                "cache_hits": l2_cache_hits,
+                "cache_hit_rate_pct": round(
+                    100.0 * l2_cache_hits / max(1, l2_gray_inputs), 2
+                ),
+                "confirmed_debris_count": l2_confirmed_debris,
+                "rejected_bg_count": l2_rejected_bg,
+                "call_logs": l2_call_logs,
+            }
+            if args.enable_l2_vlm
             else None
         ),
         "detections_summary": {
@@ -661,6 +784,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--l1-tau-high", type=float, default=0.20)
     parser.add_argument("--l1-tau-low", type=float, default=0.0)
     parser.add_argument("--l1-s-neg-reject", type=float, default=0.80)
+    parser.add_argument("--enable-l2-vlm", action="store_true")
+    parser.add_argument(
+        "--l2-vlm-model",
+        type=str,
+        default="Qwen/Qwen2.5-VL-3B-Instruct",
+    )
+    parser.add_argument("--l2-cooldown-sec", type=float, default=4.0)
+    parser.add_argument("--l2-cache-iou", type=float, default=0.45)
     return parser.parse_args()
 
 
