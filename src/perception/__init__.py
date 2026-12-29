@@ -18,6 +18,11 @@ from .l2_vlm_arbiter import (
     L2VLMArbiter,
     SpatialArbiterCache,
 )
+from .road_mask_builder import (
+    RoadMaskConfig,
+    TwoLevelRoadMasks,
+    fuse_two_level_road_masks,
+)
 
 __all__ = [
     "ClosedSetDetection",
@@ -31,6 +36,9 @@ __all__ = [
     "L2ArbiterConfig",
     "L2Verdict",
     "L2VLMArbiter",
+    "RoadMaskConfig",
     "SpatialArbiterCache",
     "StaticCandidate",
+    "TwoLevelRoadMasks",
+    "fuse_two_level_road_masks",
 ]

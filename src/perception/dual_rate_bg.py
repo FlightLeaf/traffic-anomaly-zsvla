@@ -157,9 +157,13 @@ class DualRateBackgroundSubtractor:
         self,
         config: DualRateConfig | None = None,
         roi_polygon_norm: Sequence[Sequence[float]] | None = None,
+        roi_mask_u8: np.ndarray | None = None,
     ) -> None:
         self.config = config or DualRateConfig()
         self.roi_polygon_norm = list(roi_polygon_norm) if roi_polygon_norm else None
+        self._external_roi_mask_u8 = (
+            roi_mask_u8.copy() if roi_mask_u8 is not None else None
+        )
 
         self._initialized = False
         self._frame_index = 0
@@ -216,11 +220,23 @@ class DualRateBackgroundSubtractor:
 
     def _init_state(self, ycrcb_u8: np.ndarray) -> None:
         self._height, self._width = ycrcb_u8.shape[:2]
-        self._roi_mask_u8 = build_roi_mask(
-            self._height,
-            self._width,
-            self.roi_polygon_norm,
-        )
+        if self._external_roi_mask_u8 is not None:
+            ext = self._external_roi_mask_u8
+            if ext.ndim == 3:
+                ext = cv2.cvtColor(ext, cv2.COLOR_BGR2GRAY)
+            if ext.shape[:2] != (self._height, self._width):
+                ext = cv2.resize(
+                    ext,
+                    (self._width, self._height),
+                    interpolation=cv2.INTER_NEAREST,
+                )
+            self._roi_mask_u8 = np.where(ext > 0, 255, 0).astype(np.uint8)
+        else:
+            self._roi_mask_u8 = build_roi_mask(
+                self._height,
+                self._width,
+                self.roi_polygon_norm,
+            )
         self._roi_area = max(1, int(cv2.countNonZero(self._roi_mask_u8)))
         rx, ry, rw, rh = cv2.boundingRect(self._roi_mask_u8)
         if rw == 0 or rh == 0:

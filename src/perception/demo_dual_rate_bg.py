@@ -28,11 +28,27 @@ def draw_grid_reference(
     frame_bgr: np.ndarray,
     out_path: Path,
     roi_polygon_norm: list[list[float]] | None = None,
+    roi_mask_u8: np.ndarray | None = None,
 ) -> None:
     """Save first frame overlaid with a normalized [0.0..1.0] coordinate grid."""
     canvas = frame_bgr.copy()
     h, w = canvas.shape[:2]
-    if roi_polygon_norm:
+    if roi_mask_u8 is not None:
+        resized = (
+            cv2.resize(roi_mask_u8, (w, h), interpolation=cv2.INTER_NEAREST)
+            if roi_mask_u8.shape[:2] != (h, w)
+            else roi_mask_u8
+        )
+        overlay = canvas.copy()
+        overlay[resized > 0] = (0, 180, 0)
+        cv2.addWeighted(overlay, 0.22, canvas, 0.78, 0.0, canvas)
+        contours, _ = cv2.findContours(
+            (resized > 0).astype(np.uint8) * 255,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )
+        cv2.drawContours(canvas, contours, -1, (0, 255, 100), 2, cv2.LINE_AA)
+    elif roi_polygon_norm:
         pts = np.array(
             [[int(round(x * w)), int(round(y * h))] for x, y in roi_polygon_norm],
             dtype=np.int32,
@@ -104,6 +120,7 @@ def compose_quad_view(
     closed_detections: list[ClosedSetDetection] | None = None,
     l1_results: list[L1CandidateResult] | None = None,
     l2_verdicts: dict[int, L2Verdict] | None = None,
+    roi_mask_u8: np.ndarray | None = None,
     tile_w: int = 640,
     tile_h: int = 360,
 ) -> np.ndarray:
@@ -112,7 +129,19 @@ def compose_quad_view(
 
     # Top-Left: Input frame + ROI + closed-set boxes + static candidates + HUD
     tl = frame_bgr.copy()
-    if roi_polygon_norm:
+    if roi_mask_u8 is not None:
+        resized_roi = (
+            cv2.resize(roi_mask_u8, (w, h), interpolation=cv2.INTER_NEAREST)
+            if roi_mask_u8.shape[:2] != (h, w)
+            else roi_mask_u8
+        )
+        contours, _ = cv2.findContours(
+            (resized_roi > 0).astype(np.uint8) * 255,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )
+        cv2.drawContours(tl, contours, -1, (255, 200, 0), 2, cv2.LINE_AA)
+    elif roi_polygon_norm:
         pts = np.array(
             [[int(round(x * w)), int(round(y * h))] for x, y in roi_polygon_norm],
             dtype=np.int32,
@@ -344,6 +373,12 @@ def run_demo(args: argparse.Namespace) -> dict:
     work_w = args.width
     work_h = args.height if args.height > 0 else int(round(src_h * (work_w / src_w)))
     roi_polygon = load_roi_polygon(Path(args.roi_json)) if args.roi_json else None
+    roi_mask_u8 = None
+    if args.roi_mask_png:
+        loaded_mask = cv2.imread(str(args.roi_mask_png), cv2.IMREAD_GRAYSCALE)
+        if loaded_mask is None:
+            raise FileNotFoundError(f"ROI mask PNG not found: {args.roi_mask_png}")
+        roi_mask_u8 = (loaded_mask > 0).astype(np.uint8) * 255
 
     cfg = DualRateConfig(
         fps=src_fps,
@@ -353,7 +388,11 @@ def run_demo(args: argparse.Namespace) -> dict:
         diff_thresh_slow=args.diff_thresh,
         use_shadow_suppression=not args.disable_shadow_suppression,
     )
-    subtractor = DualRateBackgroundSubtractor(cfg, roi_polygon_norm=roi_polygon)
+    subtractor = DualRateBackgroundSubtractor(
+        cfg,
+        roi_polygon_norm=roi_polygon,
+        roi_mask_u8=roi_mask_u8,
+    )
     detector: DFineClosedSetDetector | None = None
     if args.closed_set_model:
         detector = DFineClosedSetDetector(
@@ -466,7 +505,12 @@ def run_demo(args: argparse.Namespace) -> dict:
 
             for frame, dec_ms, dets in zip(batch_frames, batch_dec_ms, batch_dets):
                 if processed == 0:
-                    draw_grid_reference(frame, grid_path, roi_polygon_norm=roi_polygon)
+                    draw_grid_reference(
+                        frame,
+                        grid_path,
+                        roi_polygon_norm=roi_polygon,
+                        roi_mask_u8=roi_mask_u8,
+                    )
 
                 closed_boxes = [d.bbox_xyxy for d in dets] if dets is not None else None
                 res = subtractor.process(
@@ -562,6 +606,7 @@ def run_demo(args: argparse.Namespace) -> dict:
                     closed_detections=dets,
                     l1_results=l1_results,
                     l2_verdicts=l2_verdicts,
+                    roi_mask_u8=roi_mask_u8,
                 )
                 writer.write(quad)
                 if processed + 1 == snapshot_frame:
@@ -758,6 +803,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-area-px", type=int, default=250)
     parser.add_argument("--diff-thresh", type=float, default=24.0)
     parser.add_argument("--roi-json", type=str, default=None)
+    parser.add_argument("--roi-mask-png", type=str, default=None)
     parser.add_argument("--disable-shadow-suppression", action="store_true")
     parser.add_argument(
         "--closed-set-model",
