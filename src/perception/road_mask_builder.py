@@ -50,10 +50,12 @@ class RoadMaskConfig:
     traffic_min_hits: float = 2.0
     core_traffic_min_hits: float = 5.0
     min_component_traffic_px: int = 120
-    min_car_width_px: float = 52.0
+    close_kernel_size: int = 21
+    min_car_width_px: float = 38.0
     effective_y_min_norm: float | None = None
     sam_num_pos_points: int = 10
-    sam_num_neg_points: int = 6
+    sam_num_neg_points: int = 10
+    sam_min_pos_hits: float = 5.0
     vram_fraction: float = 0.50
 
 
@@ -194,21 +196,62 @@ def estimate_effective_y_cutoff(
     return int(round(0.24 * height))
 
 
+def extract_oneformer_road_label_ids(
+    id2label: dict[int | str, str],
+) -> list[int]:
+    """Extract road/route class IDs from ADE20K-style comma-separated label maps.
+
+    In ADE20K, class 6 is named ``"road, route"`` while class 54 is ``"runway"``.
+    Token-splitting avoids missing ``"road, route"`` and excludes airport runways.
+    """
+    road_ids: list[int] = []
+    for k, v in id2label.items():
+        tokens = {tok.strip().lower() for tok in str(v).replace("/", ",").split(",")}
+        if tokens & {"road", "route"}:
+            road_ids.append(int(k))
+    return sorted(road_ids) if road_ids else [6]
+
+
+def _detect_green_nonmotor_mask(clean_bg_bgr: np.ndarray) -> np.ndarray:
+    """Detect green painted non-motorized zones and roadside foliage in HSV."""
+    hsv = cv2.cvtColor(clean_bg_bgr, cv2.COLOR_BGR2HSV)
+    green = (
+        (hsv[:, :, 0] >= 35)
+        & (hsv[:, :, 0] <= 95)
+        & (hsv[:, :, 1] >= 45)
+        & (hsv[:, :, 2] >= 40)
+    ).astype(np.uint8) * 255
+    open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    return cv2.morphologyEx(green, cv2.MORPH_OPEN, open_k)
+
+
 def sample_sam_prompts_from_heatmap(
     heatmap: np.ndarray,
     num_pos: int = 10,
-    num_neg: int = 6,
-    min_pos_hits: float = 3.0,
+    num_neg: int = 10,
+    min_pos_hits: float = 5.0,
+    clean_bg_bgr: np.ndarray | None = None,
+    edge_margin_ratio: float = 0.04,
 ) -> list[tuple[int, int, int]]:
     """Auto-sample spatially distributed (x, y, label) prompts for SAM 2.1.
 
-    Positive points (label=1) are picked greedily from local traffic heatmap peaks
-    with minimum spatial separation; negative points (label=0) are picked from
-    zero-traffic regions away from the traffic footprint.
+    Positive points (label=1) are picked greedily from high-confidence traffic
+    heatmap peaks away from extreme horizontal frame edges; negative points
+    (label=0) combine zero-traffic green non-motorized/foliage interiors (when
+    ``clean_bg_bgr`` is given) with outer-margin and sky grid candidates.
     """
     h, w = heatmap.shape[:2]
     smooth = cv2.GaussianBlur(heatmap, (0, 0), sigmaX=7.0)
-    pos_candidates = np.argwhere(smooth >= min_pos_hits)
+    nz = smooth[smooth > 0]
+    adaptive_floor = float(np.percentile(nz, 95)) * 0.08 if nz.size > 0 else 0.0
+    eff_min_hits = max(float(min_pos_hits), adaptive_floor)
+
+    margin_x = int(round(w * edge_margin_ratio))
+    valid_pos = smooth >= eff_min_hits
+    if margin_x > 0 and (w - 2 * margin_x) > 10:
+        valid_pos[:, :margin_x] = False
+        valid_pos[:, w - margin_x :] = False
+    pos_candidates = np.argwhere(valid_pos)
 
     prompts: list[tuple[int, int, int]] = []
     min_dist_sq = float((min(h, w) * 0.11) ** 2)
@@ -235,28 +278,63 @@ def sample_sam_prompts_from_heatmap(
     safety_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41))
     non_traffic = cv2.bitwise_not(cv2.dilate(traffic_bin, safety_kernel))
 
+    selected_neg: list[tuple[int, int]] = []
+    neg_min_dist_sq = float((min(h, w) * 0.09) ** 2)
+
+    # Priority negative points inside zero-traffic green non-motorized / foliage zones
+    if clean_bg_bgr is not None and num_neg > 0:
+        green_non_traffic = cv2.bitwise_and(
+            _detect_green_nonmotor_mask(clean_bg_bgr), non_traffic
+        )
+        # Exclude upper sky/trees slightly so at least mid/lower green zones get focus
+        dist_map = cv2.distanceTransform(green_non_traffic, cv2.DIST_L2, 5)
+        max_green_neg = min(3, max(1, num_neg // 3))
+        green_cand = np.argwhere(dist_map >= 10.0)
+        if len(green_cand) > 0:
+            # Prefer large interior regions in mid/lower half (y >= 0.35)
+            dvals = dist_map[green_cand[:, 0], green_cand[:, 1]]
+            y_weight = np.where(green_cand[:, 0] >= int(0.35 * h), 1.5, 0.7)
+            g_order = np.argsort(-(dvals * y_weight))
+            g_stride = max(1, len(g_order) // 4000)
+            green_added = 0
+            for idx in g_order[::g_stride]:
+                py, px = int(green_cand[idx, 0]), int(green_cand[idx, 1])
+                if all(
+                    (px - sx) ** 2 + (py - sy) ** 2 >= neg_min_dist_sq
+                    for sx, sy in selected_neg
+                ):
+                    selected_neg.append((px, py))
+                    prompts.append((px, py, 0))
+                    green_added += 1
+                    if green_added >= max_green_neg or len(selected_neg) >= num_neg:
+                        break
+
     # Candidate grid across top sky/buildings and outer left/right margins
     neg_grid_norm = [
         (0.08, 0.08),
         (0.50, 0.06),
         (0.90, 0.08),
         (0.88, 0.28),
-        (0.92, 0.52),
-        (0.95, 0.72),
+        (0.84, 0.52),
+        (0.92, 0.55),
+        (0.94, 0.72),
         (0.04, 0.25),
-        (0.04, 0.45),
-        (0.75, 0.16),
+        (0.04, 0.48),
+        (0.76, 0.18),
         (0.20, 0.10),
+        (0.82, 0.64),
     ]
-    neg_added = 0
     for nx, ny in neg_grid_norm:
+        if len(selected_neg) >= num_neg:
+            break
         px = int(np.clip(round(nx * w), 0, w - 1))
         py = int(np.clip(round(ny * h), 0, h - 1))
-        if non_traffic[py, px] > 0:
+        if non_traffic[py, px] > 0 and all(
+            (px - sx) ** 2 + (py - sy) ** 2 >= neg_min_dist_sq
+            for sx, sy in selected_neg
+        ):
+            selected_neg.append((px, py))
             prompts.append((px, py, 0))
-            neg_added += 1
-            if neg_added >= num_neg:
-                break
 
     return prompts
 
@@ -292,9 +370,10 @@ def fuse_two_level_road_masks(
     h, w = seg_road_mask_u8.shape[:2]
     seg_bin = (seg_road_mask_u8 > 0).astype(np.uint8) * 255
 
-    # Close thin lane-marking gaps before connected-component validation
-    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-    seg_clean = cv2.morphologyEx(seg_bin, cv2.MORPH_CLOSE, close_k)
+    # Close thin lane-marking gaps before connected-component validation without
+    # bridging separated off-road parking lots across wide curbs.
+    pre_close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    seg_clean = cv2.morphologyEx(seg_bin, cv2.MORPH_CLOSE, pre_close_k)
 
     # Traffic support & high-confidence drivable core
     traffic_support = (heatmap >= config.traffic_min_hits).astype(np.uint8) * 255
@@ -323,8 +402,12 @@ def fuse_two_level_road_masks(
         validated_seg[comp] = 255
 
     # Level-1: Full drivable road mask (validated semantic + high-confidence core)
+    # Seal wider raised yellow lane-divider slits (e.g., 10-15 px) after off-road
+    # component rejection so valid lanes form a contiguous drivable mask.
+    final_k = max(3, int(config.close_kernel_size) | 1)
+    final_close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (final_k, final_k))
     full_road = cv2.bitwise_or(validated_seg, traffic_core)
-    full_road = cv2.morphologyEx(full_road, cv2.MORPH_CLOSE, close_k)
+    full_road = cv2.morphologyEx(full_road, cv2.MORPH_CLOSE, final_close_k)
     full_road = _fill_small_holes(full_road, max_hole_area=int(h * w * 0.008))
 
     # Level-2: Effective debris perception ROI (perspective depth cutoff)
@@ -423,14 +506,7 @@ def segment_road_oneformer(
             .numpy()
         )
 
-    road_ids = [
-        int(k)
-        for k, v in model.config.id2label.items()
-        if str(v).lower() in {"road", "route", "runway"}
-    ]
-    if not road_ids:
-        road_ids = [6]  # ADE20K standard road class id
-
+    road_ids = extract_oneformer_road_label_ids(model.config.id2label)
     road_mask = np.isin(seg_map, road_ids).astype(np.uint8) * 255
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
@@ -450,7 +526,8 @@ def segment_road_sam2(
     heatmap: np.ndarray,
     model_id: str = "facebook/sam2.1-hiera-small",
     num_pos: int = 10,
-    num_neg: int = 6,
+    num_neg: int = 10,
+    min_pos_hits: float = 5.0,
     device: str = "auto",
 ) -> tuple[np.ndarray, list[tuple[int, int, int]], float]:
     """Segment road pixels on clean background using SAM 2.1 auto-prompts."""
@@ -463,7 +540,13 @@ def segment_road_sam2(
         if device == "auto"
         else torch.device(device)
     )
-    prompts = sample_sam_prompts_from_heatmap(heatmap, num_pos=num_pos, num_neg=num_neg)
+    prompts = sample_sam_prompts_from_heatmap(
+        heatmap,
+        num_pos=num_pos,
+        num_neg=num_neg,
+        min_pos_hits=min_pos_hits,
+        clean_bg_bgr=clean_bg_bgr,
+    )
     if not prompts:
         h, w = clean_bg_bgr.shape[:2]
         return np.zeros((h, w), dtype=np.uint8), [], 0.0
@@ -496,8 +579,13 @@ def segment_road_sam2(
         cand_masks = masks_list[0][0].numpy() > 0
         iou_scores = outputs.iou_scores[0, 0].float().cpu().numpy()
 
-    # Pick the multimask candidate maximizing overlap with traffic heatmap
+    # Pick the multimask candidate maximizing overlap with traffic heatmap while
+    # penalizing sky bleed and zero-traffic green non-motorized zone bleed
     traffic_bin = heatmap >= 2.0
+    green_non_traffic = (_detect_green_nonmotor_mask(clean_bg_bgr) > 0) & (
+        heatmap <= 0.0
+    )
+    green_total = float(np.count_nonzero(green_non_traffic))
     best_mask = cand_masks[int(np.argmax(iou_scores))]
     if np.any(traffic_bin):
         best_score = -1.0
@@ -506,7 +594,12 @@ def segment_road_sam2(
             recall = inter / max(1.0, float(np.count_nonzero(traffic_bin)))
             # Penalize masks that bleed excessively into zero-traffic sky (top 15%)
             sky_bleed = float(np.mean(m[0 : max(1, int(m.shape[0] * 0.15)), :]))
-            score = recall + 0.25 * float(iou_s) - 1.5 * sky_bleed
+            green_bleed = (
+                float(np.count_nonzero(m & green_non_traffic)) / green_total
+                if green_total >= 500.0
+                else 0.0
+            )
+            score = recall + 0.25 * float(iou_s) - 1.5 * sky_bleed - 0.6 * green_bleed
             if score > best_score:
                 best_score = score
                 best_mask = m
@@ -608,6 +701,7 @@ def run_builder(args: argparse.Namespace) -> dict:
         dfine_model_id=args.dfine_model,
         median_samples=args.median_samples,
         heatmap_stride=args.heatmap_stride,
+        close_kernel_size=args.close_kernel_size,
         min_car_width_px=args.min_car_width_px,
         effective_y_min_norm=args.effective_y_min_norm,
         vram_fraction=args.vram_fraction,
@@ -703,6 +797,7 @@ def run_builder(args: argparse.Namespace) -> dict:
                 model_id=cfg.sam2_model_id,
                 num_pos=cfg.sam_num_pos_points,
                 num_neg=cfg.sam_num_neg_points,
+                min_pos_hits=cfg.sam_min_pos_hits,
                 device=args.device,
             )
 
@@ -846,7 +941,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--duration-sec", type=float, default=60.0)
     parser.add_argument("--median-samples", type=int, default=45)
     parser.add_argument("--heatmap-stride", type=int, default=2)
-    parser.add_argument("--min-car-width-px", type=float, default=52.0)
+    parser.add_argument("--close-kernel-size", type=int, default=21)
+    parser.add_argument("--min-car-width-px", type=float, default=38.0)
     parser.add_argument("--effective-y-min-norm", type=float, default=None)
     parser.add_argument("--vram-fraction", type=float, default=0.50)
     parser.add_argument("--device", type=str, default="auto")

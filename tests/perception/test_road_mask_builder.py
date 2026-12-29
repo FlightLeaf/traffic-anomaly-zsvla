@@ -9,6 +9,7 @@ from src.perception.road_mask_builder import (
     RoadMaskConfig,
     accumulate_ground_contact_heatmap,
     estimate_effective_y_cutoff,
+    extract_oneformer_road_label_ids,
     fuse_two_level_road_masks,
     mask_to_normalized_polygon,
     sample_sam_prompts_from_heatmap,
@@ -129,3 +130,76 @@ def test_dual_rate_bg_accepts_pixel_level_roi_mask_png() -> None:
     assert last is not None
     assert len(last.candidates) == 1
     assert last.candidates[0].bbox_xyxy[0] >= 140
+
+
+def test_extract_oneformer_road_label_ids_handles_ade20k_comma_labels() -> None:
+    """ADE20K 'road, route' (id 6) must match while 'runway' (id 54) is excluded."""
+    ade_labels = {
+        0: "wall",
+        6: "road, route",
+        11: "sidewalk, pavement",
+        54: "runway",
+    }
+    assert extract_oneformer_road_label_ids(ade_labels) == [6]
+    # Fallback to [6] when no matching label exists
+    assert extract_oneformer_road_label_ids({0: "wall", 54: "runway"}) == [6]
+
+
+def test_fuse_two_level_masks_seals_narrow_lane_divider_slit() -> None:
+    """A 14 px vertical raised yellow lane divider slit touching bottom must seal."""
+    h, w = 200, 300
+    seg_mask = np.zeros((h, w), dtype=np.uint8)
+    # Two adjacent lanes separated by a 14 px vertical divider slit down to bottom
+    seg_mask[60:200, 60:140] = 255
+    seg_mask[60:200, 154:240] = 255
+
+    per_frame_boxes = [[(70, 100, 130, 170), (165, 100, 225, 170)] for _ in range(8)]
+    heatmap, scale_samples = accumulate_ground_contact_heatmap(h, w, per_frame_boxes)
+    cfg = RoadMaskConfig(
+        traffic_min_hits=2.0,
+        core_traffic_min_hits=5.0,
+        min_component_traffic_px=30,
+        close_kernel_size=21,
+        min_car_width_px=38.0,
+    )
+    res = fuse_two_level_road_masks(
+        seg_road_mask_u8=seg_mask,
+        heatmap=heatmap,
+        scale_samples=scale_samples,
+        config=cfg,
+        backend="sam2",
+    )
+    # Center of the 14 px divider slit must be sealed in Level-1 & Level-2
+    assert int(np.count_nonzero(res.full_road_mask[100:190, 145:150])) > 0
+    assert int(np.count_nonzero(res.effective_debris_mask[100:190, 145:150])) > 0
+
+
+def test_sample_sam_prompts_places_negative_in_green_nonmotor_and_skips_edge_pos() -> (
+    None
+):
+    """Green zero-traffic zone gets a negative prompt; edge peak is skipped."""
+    h, w = 240, 360
+    heatmap = np.zeros((h, w), dtype=np.float32)
+    # Strong main-road traffic in center-left
+    heatmap[100:220, 60:200] = 40.0
+    # Weak stray vehicle on extreme right border (x >= 96%)
+    heatmap[80:110, 348:360] = 8.0
+
+    bg = np.full((h, w, 3), 110, dtype=np.uint8)
+    # Vivid green painted non-motorized waiting zone on mid-right (BGR green)
+    bg[120:200, 270:350] = (50, 155, 55)
+
+    prompts = sample_sam_prompts_from_heatmap(
+        heatmap,
+        num_pos=8,
+        num_neg=8,
+        min_pos_hits=5.0,
+        clean_bg_bgr=bg,
+        edge_margin_ratio=0.04,
+    )
+    pos = [p for p in prompts if p[2] == 1]
+    neg = [p for p in prompts if p[2] == 0]
+
+    assert len(pos) >= 2
+    assert all(px < int(w * 0.96) for px, _, _ in pos)
+    assert any(270 <= px < 350 and 120 <= py < 200 for px, py, _ in neg)
